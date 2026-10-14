@@ -1,28 +1,29 @@
 import os
 import sqlite3
 from datetime import datetime, timedelta, timezone
-from typing import Self, Union, Literal
+from typing import Literal, Union
 
-from pydantic import BaseModel, Field, computed_field
 from looker_sdk.rtl.auth_token import AccessToken, AuthToken
+from pydantic import BaseModel, Field, computed_field
 
-from lkr_auth.types import NewTokenCallback
 
 class LkrAuthConfig(BaseModel):
-    oauth_client_id: str
-    oauth_redirect_uri: str
+    oauth_client_id: str = "lkr-cli"
+    oauth_redirect_uri: str = "http://localhost:8000/callback"
     looker_api_version: str = "4.0"
-    
+    db_path: str = "~/.lkr/auth.db"
+
     # Optional API key fallback
     api_key: Union["LookerApiKey", None] = None
     force_oauth: bool = False
     use_production: bool = True
-    
+
     @property
     def use_sdk(self) -> Literal["oauth", "api_key"]:
         if self.force_oauth:
             return "oauth"
         return "api_key" if self.api_key else "oauth"
+
 
 class LookerApiKey(BaseModel):
     client_id: str = Field(..., min_length=1)
@@ -30,7 +31,7 @@ class LookerApiKey(BaseModel):
     base_url: str = Field(..., min_length=1)
 
     @classmethod
-    def from_env(cls):
+    def from_env(cls) -> Union["LookerApiKey", None]:
         try:
             return cls(
                 client_id=os.environ.get("LOOKERSDK_CLIENT_ID"),  # type: ignore
@@ -39,6 +40,7 @@ class LookerApiKey(BaseModel):
             )
         except Exception:
             return None
+
 
 class CurrentAuth(BaseModel):
     instance_name: str
@@ -70,7 +72,7 @@ class CurrentAuth(BaseModel):
             datetime.now(timezone.utc) + timedelta(seconds=self.expires_in)
         ).isoformat()
 
-    def __add__(self, other: Union[AccessToken, AuthToken]) -> Self:
+    def __add__(self, other: Union[AccessToken, AuthToken]) -> "CurrentAuth":
         self.access_token = other.access_token or ""
         self.refresh_token = other.refresh_token or ""
         self.token_type = other.token_type or ""
@@ -116,7 +118,7 @@ class CurrentAuth(BaseModel):
             refresh_expires_at=row["refresh_expires_at"],
             base_url=row["base_url"],
             from_db=True,
-            use_production=row["use_production"],
+            use_production=bool(row["use_production"]),
         )
 
     def to_access_token(self) -> AccessToken:
@@ -144,30 +146,71 @@ class CurrentAuth(BaseModel):
         new_token: Union[AccessToken, AuthToken] | None = None,
         commit: bool = True,
     ):
+        if new_token:
+            self.access_token = new_token.access_token or self.access_token
+            self.token_type = new_token.token_type or self.token_type
+            self.expires_in = new_token.expires_in or 0
+            if new_token.refresh_token:
+                self.refresh_token = new_token.refresh_token
+
         expires_at = (
-            datetime.now(timezone.utc)
-            + timedelta(seconds=(new_token.expires_in or 0) if new_token else 0)
+            datetime.now(timezone.utc) + timedelta(seconds=self.expires_in)
         ).isoformat()
         refresh_expires_at = (
             datetime.fromisoformat(expires_at) + timedelta(days=30)
         ).isoformat()
+
         if self.from_db and new_token:
-            connection.execute(
-                "UPDATE auth SET access_token = ?, token_type = ?, expires_at = ? WHERE current_instance = 1",
-                (
-                    new_token.access_token,
-                    new_token.token_type,
-                    expires_at,
-                ),
-            )
+            if new_token.refresh_token:
+                self.refresh_expires_at = refresh_expires_at
+                connection.execute(
+                    """
+                    UPDATE auth
+                    SET access_token = ?, token_type = ?, expires_at = ?, refresh_token = ?, refresh_expires_at = ?
+                    WHERE instance_name = ?
+                    """,
+                    (
+                        self.access_token,
+                        self.token_type,
+                        expires_at,
+                        self.refresh_token,
+                        self.refresh_expires_at,
+                        self.instance_name,
+                    ),
+                )
+            else:
+                connection.execute(
+                    "UPDATE auth SET access_token = ?, token_type = ?, expires_at = ? WHERE instance_name = ?",
+                    (
+                        self.access_token,
+                        self.token_type,
+                        expires_at,
+                        self.instance_name,
+                    ),
+                )
         else:
+            self.refresh_expires_at = refresh_expires_at
             connection.execute(
-                "INSERT INTO auth (instance_name, access_token, refresh_token, refresh_expires_at, token_type, expires_at, current_instance, base_url, use_production) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                """
+                INSERT INTO auth (
+                    instance_name, access_token, refresh_token, refresh_expires_at,
+                    token_type, expires_at, current_instance, base_url, use_production
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(instance_name) DO UPDATE SET
+                    access_token = excluded.access_token,
+                    refresh_token = excluded.refresh_token,
+                    refresh_expires_at = excluded.refresh_expires_at,
+                    token_type = excluded.token_type,
+                    expires_at = excluded.expires_at,
+                    current_instance = excluded.current_instance,
+                    base_url = excluded.base_url,
+                    use_production = excluded.use_production
+                """,
                 (
                     self.instance_name,
                     self.access_token,
                     self.refresh_token,
-                    refresh_expires_at,
+                    self.refresh_expires_at,
                     self.token_type,
                     expires_at,
                     1,
@@ -175,7 +218,10 @@ class CurrentAuth(BaseModel):
                     self.use_production,
                 ),
             )
+            self.from_db = True
+
         if commit:
             connection.commit()
+
 
 LkrAuthConfig.model_rebuild()

@@ -18,15 +18,28 @@ from lkr_auth.utils import MonkeyPatchTransport
 
 logger = logging.getLogger(__name__)
 
-__all__ = ["get_auth", "ApiKeyAuthSession", "DbOAuthSession"]
+__all__ = [
+    "get_auth",
+    "get_auth_session",
+    "init_api_key_sdk",
+    "init_oauth_sdk",
+    "SqlLiteAuth",
+    "ApiKeyAuth",
+    "ApiKeyAuthSession",
+    "DbOAuthSession",
+]
 
 
 def get_auth(config: LkrAuthConfig) -> Union["SqlLiteAuth", "ApiKeyAuth"]:
     if config.use_sdk == "api_key" and config.api_key:
         logger.info("Using API key authentication")
-        return ApiKeyAuth(config.api_key, use_production=config.use_production)
+        return ApiKeyAuth(
+            config.api_key,
+            use_production=config.use_production,
+            api_version=config.looker_api_version,
+        )
     else:
-        return SqlLiteAuth(config)
+        return SqlLiteAuth(config, db_path=config.db_path)
 
 
 class ApiKeyApiSettings(ApiSettings):
@@ -61,10 +74,17 @@ class OAuthApiSettings(ApiSettings):
 
 
 class ApiKeyAuthSession(AuthSession):
-    def __init__(self, *args, use_production: bool, api_version: str, **kwargs):
+    def __init__(
+        self,
+        *args,
+        use_production: bool,
+        api_version: str = "4.0",
+        **kwargs,
+    ):
         super().__init__(*args, **kwargs)
         self.use_production = use_production
-        self.api_version = api_version
+        if not getattr(self, "api_version", None):
+            self.api_version = api_version
 
     def _login(self, *args, **kwargs):
         super()._login(*args, **kwargs)
@@ -142,8 +162,10 @@ def get_auth_session(
     new_token_callback: NewTokenCallback,
     *,
     access_token: AccessToken | None = None,
+    use_production: bool | None = None,
 ) -> DbOAuthSession:
     settings = OAuthApiSettings(base_url, config)
+    settings.is_configured()
     transport = MonkeyPatchTransport.configure(settings)
     auth = DbOAuthSession(
         settings=settings,
@@ -154,14 +176,16 @@ def get_auth_session(
         version=config.looker_api_version,
         api_version=config.looker_api_version,
         new_token_callback=new_token_callback,
-        use_production=config.use_production,
+        use_production=config.use_production if use_production is None else use_production,
     )
     if access_token:
         auth.token.set_token(access_token)
     return auth
 
 
-def init_api_key_sdk(api_key: LookerApiKey, use_production: bool, api_version: str = "4.0") -> Looker40SDK:
+def init_api_key_sdk(
+    api_key: LookerApiKey, use_production: bool, api_version: str = "4.0"
+) -> Looker40SDK:
     settings = ApiKeyApiSettings(api_key)
     settings.is_configured()
     transport = RequestsTransport.configure(settings)
@@ -172,7 +196,6 @@ def init_api_key_sdk(api_key: LookerApiKey, use_production: bool, api_version: s
             serialize.deserialize40,  # type: ignore
             api_version,
             use_production=use_production,
-            api_version=api_version, # Pass to init twice? No, check signature
         ),
         deserialize=serialize.deserialize40,  # type: ignore
         serialize=serialize.serialize40,  # type: ignore
@@ -187,35 +210,39 @@ def init_oauth_sdk(
     new_token_callback: NewTokenCallback,
     *,
     access_token: AccessToken | None = None,
+    use_production: bool | None = None,
 ) -> Looker40SDK:
     """Default dependency configuration"""
-    settings = OAuthApiSettings(base_url, config)
-    settings.is_configured()
-    transport = MonkeyPatchTransport.configure(settings)
-
     auth = get_auth_session(
         config,
         base_url,
         new_token_callback,
         access_token=access_token,
+        use_production=use_production,
     )
     return Looker40SDK(
         auth=auth,
         deserialize=serialize.deserialize40,  # type: ignore
         serialize=serialize.serialize40,  # type: ignore
-        transport=transport,
+        transport=auth.transport,
         api_version=config.looker_api_version,
     )
 
 
 class SqlLiteAuth:
-    def __init__(self, config: LkrAuthConfig, db_path: str = "~/.lkr/auth.db"):
+    def __init__(self, config: LkrAuthConfig, db_path: str | None = None):
         self.config = config
-        self.db_path = os.path.expanduser(db_path)
-        # Ensure the directory exists
+        self.db_path = os.path.expanduser(db_path or config.db_path)
         db_dir = os.path.dirname(self.db_path)
-        os.makedirs(db_dir, exist_ok=True)
-        self.conn = sqlite3.connect(self.db_path)
+        if db_dir:
+            os.makedirs(db_dir, mode=0o700, exist_ok=True)
+        self.conn = sqlite3.connect(self.db_path, check_same_thread=False)
+        if os.name == "posix" and os.path.exists(self.db_path):
+            try:
+                os.chmod(self.db_path, 0o600)
+            except OSError:
+                pass
+        self._closed = False
         self.conn.row_factory = sqlite3.Row
         self.conn.execute(
             """
@@ -238,11 +265,16 @@ class SqlLiteAuth:
         )
         self.conn.commit()
 
+    def close(self):
+        if not self._closed:
+            self.conn.close()
+            self._closed = True
+
     def __enter__(self):
         return self
 
     def __exit__(self, exc_type, exc_value, traceback):
-        self.conn.close()
+        self.close()
 
     def add_auth(
         self,
@@ -287,32 +319,61 @@ class SqlLiteAuth:
         if current_auth:
             if not current_auth.valid_refresh_token:
                 if prompt_refresh_invalid_token:
-                    # In a library, we can't easily prompt via CLI unless we inject a prompter.
-                    # For now, we'll raise an error or rely on the user handling the exception/flow?
-                    # original code used `self._cli_confirm_refresh_token(current_auth, quiet=True)`
-                    # We should probably try to refresh automatically if possible, or fail.
-                    # If we follow the original logic, it prompts.
-                    # But here we want a library.
-                    # Let's try to refresh automatically if we can?
-                    # Or just try to refresh if we have a refresh token?
-                    # The original check `valid_refresh_token` checks if it's expired.
-                    # If it's expired, we can't refresh. We need to re-login.
-                    raise RuntimeError(f"Refresh token for {current_auth.instance_name} is expired. Please re-login.")
+                    return self._reauthenticate_expired_token(current_auth)
                 else:
-                    raise RuntimeError(f"Refresh token for {current_auth.instance_name} is expired.")
+                    raise RuntimeError(
+                        f"Refresh token for {current_auth.instance_name} is expired."
+                    )
 
             def refresh_current_token(token: Union[AccessToken, AuthToken]):
-                current_auth.set_token(self.conn, new_token=token, commit=True)
+                if self._closed:
+                    with sqlite3.connect(self.db_path) as conn:
+                        current_auth.set_token(conn, new_token=token, commit=True)
+                else:
+                    current_auth.set_token(self.conn, new_token=token, commit=True)
 
             return init_oauth_sdk(
                 self.config,
                 current_auth.base_url,
                 new_token_callback=refresh_current_token,
                 access_token=current_auth.to_access_token(),
+                use_production=current_auth.use_production,
             )
 
         else:
             raise RuntimeError("No current instance found, please login")
+
+    def _reauthenticate_expired_token(self, current_auth: CurrentAuth) -> Looker40SDK:
+        from lkr_auth.oauth import OAuth2PKCE
+
+        def update_auth(token: Union[AccessToken, AuthToken]):
+            current_auth + token
+            if self._closed:
+                with sqlite3.connect(self.db_path) as conn:
+                    current_auth.update_refresh_expires_at(conn, commit=False)
+                    current_auth.set_token(conn, commit=True, new_token=token)
+            else:
+                current_auth.update_refresh_expires_at(self.conn, commit=False)
+                current_auth.set_token(self.conn, commit=True, new_token=token)
+
+        oauth = OAuth2PKCE(
+            config=self.config,
+            new_token_callback=update_auth,
+            use_production=current_auth.use_production,
+        )
+        login_response = oauth.initiate_login(current_auth.base_url)
+        if not login_response.get("auth_code"):
+            raise RuntimeError(
+                f"Refresh token for {current_auth.instance_name} is expired and re-authentication failed."
+            )
+        oauth.auth_code = login_response["auth_code"]
+        token = oauth.exchange_code_for_token()
+        if not token:
+            raise RuntimeError(
+                f"Refresh token for {current_auth.instance_name} is expired and token exchange failed."
+            )
+        logger.info(f"Successfully refreshed token for {current_auth.instance_name}")
+        return self.get_current_sdk(prompt_refresh_invalid_token=False)
 
     def delete_auth(self, instance_name: str):
         self.conn.execute("DELETE FROM auth WHERE instance_name = ?", (instance_name,))
@@ -327,15 +388,20 @@ class SqlLiteAuth:
             (
                 row["instance_name"],
                 row["base_url"],
-                row["current_instance"],
-                row["use_production"],
+                bool(row["current_instance"]),
+                bool(row["use_production"]),
             )
             for row in rows
         ]
 
 
 class ApiKeyAuth:
-    def __init__(self, api_key: LookerApiKey, use_production: bool, api_version: str = "4.0"):
+    def __init__(
+        self,
+        api_key: LookerApiKey,
+        use_production: bool,
+        api_version: str = "4.0",
+    ):
         self.api_key = api_key
         self.use_production = use_production
         self.api_version = api_version

@@ -1,6 +1,6 @@
 [project]
 name = "lkr-auth"
-version = "0.1.1"
+version = "0.1.2"
 description = "Standalone authentication package for Looker API, compatible with lkrdev-cli"
 readme = "README.md"
 requires-python = ">=3.10"
